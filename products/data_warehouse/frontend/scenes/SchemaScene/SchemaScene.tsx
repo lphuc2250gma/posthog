@@ -67,7 +67,12 @@ function SchemaSceneContent({ sourceId, schemaId }: SchemaSceneProps): JSX.Eleme
 
     const cleanedSourceId = cleanSourceId(sourceId)
     const showMetrics = !!featureFlags[FEATURE_FLAGS.DWH_SOURCE_METRICS]
-    const showColumnsSection = (schema?.available_columns?.length ?? 0) > 0
+    // Show the Columns section whenever the source supports column selection, even if
+    // `available_columns` is still empty (e.g., first sync hasn't run yet) — the section
+    // itself surfaces a "click Pull new schemas" message in that state. Falls back to the
+    // legacy `available_columns.length > 0` check if `supports_column_selection` is missing
+    // (older API clients that haven't picked up the new field).
+    const showColumnsSection = source?.supports_column_selection ?? (schema?.available_columns?.length ?? 0) > 0
     const visibleSections = SCHEMA_CONFIGURATION_SECTIONS.filter((key) => key !== 'columns' || showColumnsSection)
 
     useEffect(() => {

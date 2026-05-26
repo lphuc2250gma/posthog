@@ -48,6 +48,7 @@ from posthog.temporal.data_imports.sources.common.sql import (
     InvalidIdentifierError,
     SelectQueryBuilder,
     Table,
+    project_arrow_columns,
 )
 from posthog.temporal.data_imports.sources.common.sql.implementation import SQLSourceImplementation, TableStats
 from posthog.temporal.data_imports.sources.common.sql.incremental import IncrementalFieldFilter
@@ -158,6 +159,8 @@ def _build_query(
     incremental_field_type: IncrementalFieldType | None,
     db_incremental_field_last_value: Any | None,
     force_index_name: str | None = None,
+    enabled_columns: list[str] | None = None,
+    primary_keys: list[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     hint: str | None = None
     if force_index_name is not None:
@@ -169,6 +172,8 @@ def _build_query(
             schema=schema,
             table_name=table_name,
             extra_table_hint=hint,
+            enabled_columns=enabled_columns,
+            primary_keys=primary_keys,
         )
         params = result.params if isinstance(result.params, dict) else {}
         return result.sql, params
@@ -183,9 +188,37 @@ def _build_query(
         incremental_field_type=incremental_field_type,
         incremental_last_value=db_incremental_field_last_value,
         extra_table_hint=hint,
+        enabled_columns=enabled_columns,
+        primary_keys=primary_keys,
     )
     params = result.params if isinstance(result.params, dict) else {}
     return result.sql, params
+
+
+def _retained_column_names(
+    table: Table[Column],
+    enabled_columns: list[str] | None,
+    primary_keys: list[str] | None,
+    incremental_field: str | None,
+) -> list[str] | None:
+    """Mirror what `_build_query`'s SELECT clause will project, returning column names in source order.
+
+    Returns `None` when `enabled_columns is None` (sync everything) or when the projection
+    would otherwise be empty (matches `compute_projected_columns`'s fallback to `SELECT *`).
+    The list preserves the source-discovered column order so the Arrow schema lines up with
+    what `cursor.description` reports row-by-row.
+    """
+    if enabled_columns is None:
+        return None
+    retained: set[str] = set(enabled_columns)
+    for pk in primary_keys or []:
+        retained.add(pk)
+    if incremental_field:
+        retained.add(incremental_field)
+    ordered = [column.name for column in table.columns if column.name in retained]
+    if not ordered:
+        return None
+    return ordered
 
 
 def _is_bad_plan_timeout(e: pymysql.err.OperationalError) -> bool:
@@ -722,9 +755,25 @@ class MySQLImplementation(SQLSourceImplementation[MySQLSourceConfig, pymysql.Con
         incremental_field = inputs.incremental_field
         incremental_field_type = inputs.incremental_field_type
         db_incremental_field_last_value = inputs.db_incremental_field_last_value
+        enabled_columns = inputs.enabled_columns
 
         with self.connect(config) as connection:
             with connection.cursor() as cursor:
+                primary_keys = self.get_primary_keys_for_table(cursor, schema, table_name)
+                full_table = self.get_table_metadata(cursor, schema, table_name)
+
+                # Fallback on checking for an `id` field on the table. Resolve PKs before
+                # building the query so probe/sample queries project the same column set.
+                if primary_keys is None and "id" in full_table:
+                    primary_keys = ["id"]
+
+                # Project the Arrow schema down to the same columns the SELECT will emit so
+                # the streaming reader's row shape matches what dlt expects.
+                retained_columns = _retained_column_names(full_table, enabled_columns, primary_keys, incremental_field)
+                table = project_arrow_columns(full_table, retained_columns)
+                arrow_schema = table.to_arrow_schema()
+                logger.debug(f"Source schema: {arrow_schema}")
+
                 inner_query, inner_query_args = _build_query(
                     schema,
                     table_name,
@@ -732,12 +781,10 @@ class MySQLImplementation(SQLSourceImplementation[MySQLSourceConfig, pymysql.Con
                     incremental_field,
                     incremental_field_type,
                     db_incremental_field_last_value,
+                    enabled_columns=enabled_columns,
+                    primary_keys=primary_keys,
                 )
 
-                primary_keys = self.get_primary_keys_for_table(cursor, schema, table_name)
-                table = self.get_table_metadata(cursor, schema, table_name)
-                arrow_schema = table.to_arrow_schema()
-                logger.debug(f"Source schema: {arrow_schema}")
                 rows_to_sync = self.get_rows_to_sync(cursor, inner_query, inner_query_args, logger)
                 chunk_size = self.get_chunk_size(cursor, schema, table_name, inner_query, inner_query_args, logger)
                 partition_settings = (
@@ -745,10 +792,6 @@ class MySQLImplementation(SQLSourceImplementation[MySQLSourceConfig, pymysql.Con
                     if should_use_incremental_field
                     else None
                 )
-
-                # Fallback on checking for an `id` field on the table
-                if primary_keys is None and "id" in table:
-                    primary_keys = ["id"]
 
         def _stream_with_optional_force_index(force_index_name: str | None) -> Iterator[Any]:
             """Open a fresh connection and stream rows.
@@ -780,6 +823,8 @@ class MySQLImplementation(SQLSourceImplementation[MySQLSourceConfig, pymysql.Con
                         incremental_field_type,
                         db_incremental_field_last_value,
                         force_index_name=force_index_name,
+                        enabled_columns=enabled_columns,
+                        primary_keys=primary_keys,
                     )
                     logger.debug(f"MySQL query: {query.format(args)}")
 

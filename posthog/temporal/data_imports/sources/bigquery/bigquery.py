@@ -39,6 +39,7 @@ from posthog.temporal.data_imports.pipelines.pipeline.consts import DEFAULT_TABL
 from posthog.temporal.data_imports.pipelines.pipeline.typings import SourceInputs, SourceResponse
 from posthog.temporal.data_imports.pipelines.pipeline.utils import DEFAULT_PARTITION_TARGET_SIZE_IN_BYTES
 from posthog.temporal.data_imports.sources.common.http import DEFAULT_RETRY, TrackedHTTPAdapter
+from posthog.temporal.data_imports.sources.common.sql import compute_projected_columns
 from posthog.temporal.data_imports.sources.common.sql.implementation import SQLSourceImplementation
 from posthog.temporal.data_imports.sources.common.sql.incremental import IncrementalFieldFilter
 from posthog.temporal.data_imports.sources.generated_configs import BigQuerySourceConfig
@@ -369,13 +370,34 @@ def _get_rows_to_sync(
         return 0
 
 
+def _bq_select_clause(
+    enabled_columns: list[str] | None,
+    primary_keys: list[str] | None,
+    incremental_field: str | None,
+) -> str:
+    """Build the BigQuery SELECT-list, projecting `enabled_columns` if set.
+
+    Identifiers are wrapped in backticks (BigQuery's quoting). PKs and the
+    active incremental field are always retained — see
+    `common/sql/projection.compute_projected_columns`.
+    """
+    projected = compute_projected_columns(enabled_columns, primary_keys, incremental_field)
+    if projected is None:
+        return "*"
+    return ", ".join(f"`{column}`" for column in projected)
+
+
 def _get_query(
     should_use_incremental_field: bool,
     db_incremental_field_last_value: typing.Any,
     bq_table: bigquery.Table,
     incremental_field: str | None = None,
     incremental_field_type: IncrementalFieldType | None = None,
+    enabled_columns: list[str] | None = None,
+    primary_keys: list[str] | None = None,
 ) -> str:
+    select_clause = _bq_select_clause(enabled_columns, primary_keys, incremental_field)
+
     if should_use_incremental_field:
         if incremental_field is None or incremental_field_type is None:
             raise ValueError("incremental_field and incremental_field_type can't be None")
@@ -390,12 +412,12 @@ def _get_query(
 
         operator = incremental_type_to_operator(incremental_field_type)
         return f"""
-            SELECT * FROM `{bq_table.dataset_id}`.`{bq_table.table_id}`
+            SELECT {select_clause} FROM `{bq_table.dataset_id}`.`{bq_table.table_id}`
             WHERE `{incremental_field}` {operator} {last_value}
             ORDER BY `{incremental_field}` ASC
             """
 
-    return f"SELECT * FROM `{bq_table.dataset_id}`.`{bq_table.table_id}`"
+    return f"SELECT {select_clause} FROM `{bq_table.dataset_id}`.`{bq_table.table_id}`"
 
 
 class BigQueryImplementation(SQLSourceImplementation[BigQuerySourceConfig, bigquery.Client, Any]):
@@ -659,6 +681,7 @@ class BigQueryImplementation(SQLSourceImplementation[BigQuerySourceConfig, bigqu
         db_incremental_field_last_value = (
             inputs.db_incremental_field_last_value if should_use_incremental_field else None
         )
+        enabled_columns = inputs.enabled_columns
         logger = inputs.logger
 
         project_id = config.key_file.project_id
@@ -705,6 +728,12 @@ class BigQueryImplementation(SQLSourceImplementation[BigQuerySourceConfig, bigqu
             ) as bq_client:
                 bq_table = bq_client.get_table(fully_qualified_table_name)
 
+                # Once the query path runs, the destination temp table holds only the
+                # projected columns, so the Storage API session does not need to re-restrict.
+                # On the direct-storage-API path we project via `selected_fields` instead.
+                projected_columns = compute_projected_columns(enabled_columns, primary_keys, incremental_field)
+                storage_selected_fields: list[str] | None = None
+
                 if should_use_incremental_field:
                     # This is only done because incremental syncs require progress tracking.
                     # This requirement means we need to enforce an order, as otherwise
@@ -720,6 +749,8 @@ class BigQueryImplementation(SQLSourceImplementation[BigQuerySourceConfig, bigqu
                         bq_table,
                         incremental_field,
                         incremental_field_type,
+                        enabled_columns=enabled_columns,
+                        primary_keys=primary_keys,
                     )
 
                     destination_table = bigquery.Table(bq_destination_table_id)
@@ -741,6 +772,8 @@ class BigQueryImplementation(SQLSourceImplementation[BigQuerySourceConfig, bigqu
                         bq_table,
                         incremental_field,
                         incremental_field_type,
+                        enabled_columns=enabled_columns,
+                        primary_keys=primary_keys,
                     )
 
                     destination_table = bigquery.Table(bq_destination_table_id)
@@ -750,16 +783,23 @@ class BigQueryImplementation(SQLSourceImplementation[BigQuerySourceConfig, bigqu
 
                     bq_table = bq_client.get_table(destination_table)
 
+                else:
+                    # Direct-storage-API path: no query job to project, so we must restrict the
+                    # Storage API session to the selected columns explicitly.
+                    if projected_columns is not None:
+                        storage_selected_fields = projected_columns
+
                 requested_session = bigquery_storage.ReadSession(
                     table=bq_table.to_bqstorage(),
                     data_format=bigquery_storage.DataFormat.ARROW,
                     read_options=bigquery_storage.ReadSession.TableReadOptions(
+                        selected_fields=storage_selected_fields or [],
                         arrow_serialization_options=bigquery_storage.ArrowSerializationOptions(
                             # LZ4 offers a good trade-off of low resource usage for compression, so
                             # as an initial value without further testing it should do fine. That being said,
                             # TODO: Evaluate if ZSTD is a better alternative for our use case.
                             buffer_compression=bigquery_storage.ArrowSerializationOptions.CompressionCodec.LZ4_FRAME
-                        )
+                        ),
                     ),
                 )
                 with bigquery_storage_read_client(
