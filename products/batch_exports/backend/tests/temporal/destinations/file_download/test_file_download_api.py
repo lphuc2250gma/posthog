@@ -18,14 +18,19 @@ from asgiref.sync import sync_to_async
 from rest_framework import status
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
-from posthog.batch_exports.api.file_download import (
+from posthog.models.scoping import team_scope
+
+from products.batch_exports.backend.api.file_download import (
     _calculate_expiration_for_file_download,
     _generate_s3_pre_signed_url,
     _get_file_download_for_run,
 )
-from posthog.models import BatchExportDestination, BatchExportFileDownload, BatchExportOnDemand, BatchExportRun
-from posthog.models.scoping import team_scope
-
+from products.batch_exports.backend.models.batch_export import (
+    BatchExportDestination,
+    BatchExportFileDownload,
+    BatchExportOnDemand,
+    BatchExportRun,
+)
 from products.batch_exports.backend.temporal import ACTIVITIES, WORKFLOWS
 
 pytestmark = [

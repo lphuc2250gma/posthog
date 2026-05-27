@@ -23,9 +23,10 @@ from posthog.api.test.batch_exports.fixtures import create_organization
 from posthog.api.test.batch_exports.operations import create_batch_export
 from posthog.api.test.test_team import create_team
 from posthog.api.test.test_user import create_user
-from posthog.batch_exports.models import BatchExport
 from posthog.models.integration import Integration
 from posthog.temporal.common.codec import EncryptionCodec
+
+from products.batch_exports.backend.models.batch_export import BatchExport
 
 pytestmark = [
     pytest.mark.django_db,
