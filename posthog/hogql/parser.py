@@ -280,7 +280,8 @@ def _run_shadow_comparison(
     are distinguished:
       - parser-class: shadow rejects (`BaseHogQLError`) input the primary
         accepted, OR the two backends agree to parse but produce
-        different ASTs. Both raise in TEST so a regression fails loud.
+        different ASTs (compared with per-node `start` / `end` positions).
+        Both raise in TEST so a regression fails loud.
       - packaging-class: any other exception (`ImportError`,
         `RuntimeError` from the stub, a PyO3 panic). NEVER propagates;
         captured + counted only. A broken shadow wheel must not block
@@ -321,9 +322,15 @@ def _run_shadow_comparison(
             },
         )
         return
-    if clear_locations(primary_node) == clear_locations(shadow_node):
+    # Positions are part of the contract — the printer and planner consume
+    # cpp's per-node `start` / `end` spans, so a span divergence is a real
+    # divergence. Compare full nodes; `clear_locations` is only used to label
+    # a mismatch as position-only vs structural for triage.
+    if primary_node == shadow_node:
         return
-    mismatch = HogQLParserShadowMismatch(f"{rule} parser AST mismatch: {primary_backend} vs {shadow_backend}")
+    position_only = clear_locations(primary_node) == clear_locations(shadow_node)
+    kind = "position-only" if position_only else "structural"
+    mismatch = HogQLParserShadowMismatch(f"{rule} parser AST mismatch ({kind}): {primary_backend} vs {shadow_backend}")
     if test_mode:
         raise mismatch
     capture_exception(
@@ -333,6 +340,7 @@ def _run_shadow_comparison(
             "hogql_parser_primary": primary_backend,
             "hogql_parser_shadow": shadow_backend,
             "hogql_parser_statement": statement,
+            "hogql_parser_position_only_mismatch": position_only,
         },
     )
 
