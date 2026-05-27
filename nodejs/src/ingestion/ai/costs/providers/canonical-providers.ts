@@ -1,5 +1,5 @@
 // Auto-generated from OpenRouter API - Do not edit manually
-// Generated at: 2026-05-26 20:36:55 UTC
+// Generated at: 2026-05-27 11:09:21 UTC
 
 export type CanonicalProvider =
     | 'default'
