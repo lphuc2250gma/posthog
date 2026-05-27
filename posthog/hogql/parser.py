@@ -330,7 +330,14 @@ def _run_shadow_comparison(
         return
     position_only = clear_locations(primary_node) == clear_locations(shadow_node)
     kind = "position-only" if position_only else "structural"
-    mismatch = HogQLParserShadowMismatch(f"{rule} parser AST mismatch ({kind}): {primary_backend} vs {shadow_backend}")
+    # Include the offending statement so a failing test (or 1%-sample capture) is
+    # self-describing — the raised exception is otherwise just "rule + backends".
+    # Truncate to keep the message bounded; the full statement is also attached as
+    # a capture property below.
+    excerpt = statement if len(statement) <= 2000 else statement[:2000] + "…(truncated)"
+    mismatch = HogQLParserShadowMismatch(
+        f"{rule} parser AST mismatch ({kind}): {primary_backend} vs {shadow_backend}\nstatement: {excerpt!r}"
+    )
     if test_mode:
         raise mismatch
     capture_exception(
